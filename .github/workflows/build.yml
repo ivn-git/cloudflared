@@ -58,7 +58,9 @@ jobs:
           cd ../src
           
           FLAG_FILE="cmd/cloudflared/tunnel/cmd.go"
+          UPDATER_FILE="cmd/cloudflared/updater/update.go"
 
+          # Make --no-autoupdate default to true. A failed/missing patch is a warning only.
           if ! sed -n \
             '/Name:[[:space:]]*cfdflags\.NoAutoUpdate/,/Value:[[:space:]]*false/p' \
             "$FLAG_FILE" | grep -q 'Value:[[:space:]]*false'; then
@@ -66,13 +68,39 @@ jobs:
           fi
 
           sed -i \
-            '/Name:[[:space:]]*cfdflags\.NoAutoUpdate/,/Value:[[:space:]]*false/ s/Value:[[:space:]]*false/Value:   true/' \
-            "$FLAG_FILE"
+            '/Name:[[:space:]]*cfdflags\.NoAutoUpdate/,/Value:[[:space:]]*false/ s/Value:[[:space:]]*false/Value: true/' \
+            "$FLAG_FILE" || \
+            echo "::warning file=$FLAG_FILE::Could not patch the NoAutoUpdate default; build continues"
 
           if ! sed -n \
             '/Name:[[:space:]]*cfdflags\.NoAutoUpdate/,/Value:[[:space:]]*true/p' \
             "$FLAG_FILE" | grep -q 'Value:[[:space:]]*true'; then
-            echo "::warning file=$FLAG_FILE::Failed to set Value: true for NoAutoUpdate"
+            echo "::warning file=$FLAG_FILE::Failed to verify Value: true for NoAutoUpdate; build continues"
+          fi
+
+          # Disable both built-in updater endpoints. Keep the replacement formatting minimal:
+          # Go does not require alignment whitespace, and gofmt can format the source later.
+          if ! sed -E -i \
+            -e 's|^([[:space:]]*)(const[[:space:]]+)?UpdateURL[[:space:]]*=.*|\1\2UpdateURL = ""|' \
+            -e 's|^([[:space:]]*)(const[[:space:]]+)?StagingUpdateURL[[:space:]]*=.*|\1\2StagingUpdateURL = ""|' \
+            "$UPDATER_FILE"; then
+            echo "::warning file=$UPDATER_FILE::Could not patch built-in updater URLs; build continues"
+          fi
+
+          if [ ! -f "$UPDATER_FILE" ]; then
+            echo "::warning file=$UPDATER_FILE::Updater source file was not found; build continues"
+          else
+            if ! grep -Eq \
+              '^[[:space:]]*(const[[:space:]]+)?UpdateURL[[:space:]]*=[[:space:]]*""[[:space:]]*$' \
+              "$UPDATER_FILE"; then
+              echo "::warning file=$UPDATER_FILE::UpdateURL was not verified as empty; build continues"
+            fi
+
+            if ! grep -Eq \
+              '^[[:space:]]*(const[[:space:]]+)?StagingUpdateURL[[:space:]]*=[[:space:]]*""[[:space:]]*$' \
+              "$UPDATER_FILE"; then
+              echo "::warning file=$UPDATER_FILE::StagingUpdateURL was not verified as empty; build continues"
+            fi
           fi
           
           sudo timedatectl set-timezone "Asia/Novosibirsk"
@@ -86,7 +114,8 @@ jobs:
           mv -f ./cloudflared ./bin/cloudflared-linux-arm64
           
           cd ./bin
-          md5sum cloudflared-linux-arm64 > MD5.txt
+          # Keep the filename next to each checksum so S99cloudflared can select by filename.
+          md5sum -- cloudflared-linux-arm64 > MD5.txt
           echo "build_time=$(date '+%Y-%m-%d %H:%M:%S')" >> $GITHUB_ENV
       - name: Run QEMU Verification Test
         run: |
@@ -146,6 +175,24 @@ jobs:
           EOF_CONFIG
           echo "Please configure /opt/etc/cloudflared/config.yml before starting!"
           fi
+          # opkg may still hold its database lock while executing postinst.
+          # Apply the hold in the background and retry until the lock is released.
+          OPKG_BIN="/opt/bin/opkg"
+          if [ ! -x "\$OPKG_BIN" ]; then
+          OPKG_BIN="\$(command -v opkg 2>/dev/null || true)"
+          fi
+          (
+          i=0
+          while [ "\$i" -lt 30 ]; do
+          sleep 1
+          if [ -n "\$OPKG_BIN" ] && "\$OPKG_BIN" flag hold cloudflared >/dev/null 2>&1; then
+          echo "cloudflared package placed on hold to protect it from opkg upgrade."
+          exit 0
+          fi
+          i=\$((i + 1))
+          done
+          echo "Warning: opkg was not found or the package could not be placed on hold; build/install continues." >&2
+          ) >/tmp/cloudflared-opkg-hold.log 2>&1 </dev/null &
           echo "cloudflared installed successfully!"
           echo "Configure /opt/etc/cloudflared/config.yml and start service: /opt/etc/init.d/S99cloudflared start"
           exit 0
@@ -158,12 +205,15 @@ jobs:
           cd ${BUILD_DIR}/data && tar --owner=0 --group=0 -czf ../data.tar.gz .
           cd ${BUILD_DIR}
           
-          IPK_NAME="cloudflared_${{ needs.check.outputs.ver }}_aarch64-3.10.ipk"
+          # Keep a stable asset name so README's latest/download URL remains valid.
+          # The package version is still stored in the control file above.
+          IPK_NAME="cloudflared_aarch64-3.10.ipk"
           tar -czf ${DEST_DIR}/${IPK_NAME} debian-binary control.tar.gz data.tar.gz
           
           # Обновляем MD5
           cd ${DEST_DIR}
-          md5sum ${IPK_NAME} >> MD5.txt
+          # Append the IPK checksum with its filename; do not rely on line order.
+          md5sum -- "${IPK_NAME}" >> MD5.txt
       - name: Publish Release Assets
         uses: softprops/action-gh-release@v1
         with:
@@ -178,7 +228,7 @@ jobs:
             | Artifact | Type | Description |
             | --- | --- | --- |
             | [cloudflared-linux-arm64](https://github.com/${{ github.repository }}/releases/download/${{ needs.check.outputs.ver }}/cloudflared-linux-arm64) | Binary | Standalone executable |
-            | [cloudflared_${{ needs.check.outputs.ver }}_aarch64-3.10.ipk](https://github.com/${{ github.repository }}/releases/download/${{ needs.check.outputs.ver }}/cloudflared_${{ needs.check.outputs.ver }}_aarch64-3.10.ipk) | OPKG Package | Auto-install package for Entware |
+            | [cloudflared_aarch64-3.10.ipk](https://github.com/${{ github.repository }}/releases/download/${{ needs.check.outputs.ver }}/cloudflared_aarch64-3.10.ipk) | OPKG Package | Auto-install package for Entware |
           files: |
               ../src/bin/*
 
