@@ -32,6 +32,8 @@ Use the init script to control the daemon:
 
 This project uses its own update mechanism through the `S99cloudflared` init script.
 
+> **Entware protection:** During installation, the package is marked with `opkg hold`. This excludes `cloudflared` from a general `opkg upgrade` and prevents Entware from replacing this optimized build with its unoptimized `cloudflared` package, which is larger than 25 MB. The optimized package is updated through the `S99cloudflared` script instead.
+
 To check for and install the latest optimized ARM64 build, run:
 
 ```bash
