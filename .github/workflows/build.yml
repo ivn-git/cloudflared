@@ -18,14 +18,86 @@ jobs:
     outputs:
       ver: ${{ steps.getversion.outputs.ver }}
       cver: ${{ steps.getversion.outputs.cver }}
+      ready: ${{ steps.getversion.outputs.ready }}
     steps:
       - name: Check latest versions
         id: getversion
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          ver=$(curl -s https://api.github.com/repos/cloudflare/cloudflared/releases/latest | jq -r '.tag_name')
-          cver=$(curl -s https://api.github.com/repos/${{ github.repository }}/releases/latest | jq -r '.tag_name // empty')
-          echo "ver=${ver}" >> $GITHUB_OUTPUT
-          echo "cver=${cver}" >> $GITHUB_OUTPUT
+          # Do not pass a literal "null" to git clone when the GitHub API
+          # returns an error response or a response without tag_name.
+          set -u
+
+          API_HEADERS=(
+            -H "Accept: application/vnd.github+json"
+            -H "X-GitHub-Api-Version: 2022-11-28"
+          )
+          if [ -n "${GH_TOKEN:-}" ]; then
+            API_HEADERS+=( -H "Authorization: Bearer ${GH_TOKEN}" )
+          fi
+
+          get_latest_tag() {
+            local repo="$1"
+            local missing_ok="${2:-0}"
+            local response status body
+
+            response=$(curl --silent --show-error --location \
+              --connect-timeout 10 --max-time 30 \
+              --retry 3 --retry-delay 2 --retry-all-errors \
+              "${API_HEADERS[@]}" \
+              --write-out '\n%{http_code}' \
+              "https://api.github.com/repos/${repo}/releases/latest") || return 1
+
+            status="$(printf '%s\n' "$response" | tail -n 1)"
+            body="$(printf '%s\n' "$response" | sed '$d')"
+
+            if [ "$status" = "404" ] && [ "$missing_ok" = "1" ]; then
+              return 2
+            fi
+
+            if [ "$status" != "200" ]; then
+              echo "::warning::GitHub API returned HTTP ${status} for ${repo}/releases/latest" >&2
+              return 1
+            fi
+
+            printf '%s' "$body" | jq -er \
+              '.tag_name | select(type == "string" and length > 0 and . != "null")'
+          }
+
+          ver=""
+          for attempt in 1 2 3; do
+            if ver="$(get_latest_tag cloudflare/cloudflared)"; then
+              break
+            fi
+            ver=""
+            [ "$attempt" -lt 3 ] && sleep 5
+          done
+
+          cver=""
+          ready=true
+          if cver="$(get_latest_tag "${{ github.repository }}" 1)"; then
+            :
+          else
+            result=$?
+            if [ "$result" -eq 2 ]; then
+              # The fork may not have a release yet.
+              cver=""
+            else
+              ready=false
+              cver=""
+              echo "::warning::Could not determine the latest release of ${{ github.repository }}; build will be skipped"
+            fi
+          fi
+
+          if [ -z "$ver" ] || [ "$ver" = "null" ]; then
+            ready=false
+            echo "::warning::Could not determine the latest cloudflared release; build will be skipped"
+          fi
+
+          echo "ver=${ver}" >> "$GITHUB_OUTPUT"
+          echo "cver=${cver}" >> "$GITHUB_OUTPUT"
+          echo "ready=${ready}" >> "$GITHUB_OUTPUT"
       - name: Clear old workflow runs
         uses: Mattraks/delete-workflow-runs@main
         with:
@@ -36,7 +108,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     needs: check
-    if: ${{ needs.check.outputs.ver != '' && needs.check.outputs.ver != needs.check.outputs.cver }}
+    if: ${{ needs.check.outputs.ready == 'true' && needs.check.outputs.ver != '' && needs.check.outputs.ver != 'null' && needs.check.outputs.ver != needs.check.outputs.cver }}
     steps:
       - name: Fetch latest Go version
         run: |
@@ -54,7 +126,14 @@ jobs:
           install-only: true
       - name: Compile and Optimize
         run: |
-          git clone https://github.com/cloudflare/cloudflared -b ${{ needs.check.outputs.ver }} ../src
+          UPSTREAM_VERSION="${{ needs.check.outputs.ver }}"
+          if [ -z "$UPSTREAM_VERSION" ] || [ "$UPSTREAM_VERSION" = "null" ]; then
+            echo "::error::The upstream release version is empty or null; refusing to clone an invalid branch"
+            exit 1
+          fi
+
+          git clone --branch "$UPSTREAM_VERSION" --single-branch \
+            https://github.com/cloudflare/cloudflared ../src
           cd ../src
           
           FLAG_FILE="cmd/cloudflared/tunnel/cmd.go"
